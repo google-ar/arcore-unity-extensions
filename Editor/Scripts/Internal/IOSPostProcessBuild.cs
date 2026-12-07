@@ -20,7 +20,7 @@
 
 namespace Google.XR.ARCoreExtensions.Editor.Internal
 {
-    using System.IO;
+    using Google.XR.ARCoreExtensions.Internal;
     using UnityEditor;
     using UnityEditor.Callbacks;
     using UnityEditor.iOS.Xcode;
@@ -28,11 +28,27 @@ namespace Google.XR.ARCoreExtensions.Editor.Internal
 
     /// <summary>
     /// Internal script to perform iOS build post-processing.
-    /// Adds -ObjC linker flag which is required for Swift Package Manager based builds
-    /// to correctly link static libraries with categories.
+    /// Adds -ObjC linker flag to UnityFramework and copies Swift Package Manager
+    /// ARCore resource bundles into the main application bundle.
     /// </summary>
     public static class IOSPostProcessBuild
     {
+        private const string _copyResourceBundlesPhaseName = "Copy ARCore Resource Bundles";
+
+        private const string _shellPath = "/bin/sh";
+
+        private const string _copyResourceBundlesScript =
+            "set -e\n" +
+            "for bundle in \"${BUILT_PRODUCTS_DIR}\"/ARCore*.bundle; do\n" +
+            "  if [ -d \"$bundle\" ]; then\n" +
+            "    dest_dir=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}\"\n" +
+            "    mkdir -p \"$dest_dir\"\n" +
+            "    dest=\"$dest_dir/$(basename \"$bundle\")\"\n" +
+            "    rm -rf \"$dest\"\n" +
+            "    cp -RfL \"$bundle\" \"$dest\"\n" +
+            "  fi\n" +
+            "done\n";
+
         /// <summary>
         /// Callback method to be executed after the build process is complete.
         /// Executes after other post-process steps (e.g. EDM4U runs around 40-50).
@@ -42,21 +58,40 @@ namespace Google.XR.ARCoreExtensions.Editor.Internal
         [PostProcessBuild(999)]
         public static void OnPostProcessBuild(BuildTarget buildTarget, string pathToBuiltProject)
         {
-            if (buildTarget != BuildTarget.iOS)
+            if (buildTarget != BuildTarget.iOS ||
+                !ARCoreExtensionsProjectSettings.Instance.IsIOSSupportEnabled)
             {
                 return;
             }
 
-            Debug.Log("ARCore Extensions: Adding -ObjC flag to Other Linker Flags...");
+            Debug.Log(
+                "ARCore Extensions: Configuring Xcode project for Swift Package Manager...");
 
             string projectPath = PBXProject.GetPBXProjectPath(pathToBuiltProject);
             PBXProject project = new PBXProject();
             project.ReadFromFile(projectPath);
 
-            string targetGuid = project.GetUnityFrameworkTargetGuid();
+            string frameworkTargetGuid = project.GetUnityFrameworkTargetGuid();
+            string mainTargetGuid = project.GetUnityMainTargetGuid();
 
             // Add -ObjC to ensure categories in static libraries are linked.
-            project.AddBuildProperty(targetGuid, "OTHER_LDFLAGS", "-ObjC");
+            project.AddBuildProperty(frameworkTargetGuid, "OTHER_LDFLAGS", "-ObjC");
+
+            // Copy Swift Package Manager resource bundles (e.g. ARCore_GARSession.bundle)
+            // built as dependencies of UnityFramework into the main application bundle.
+            if (string.IsNullOrEmpty(
+                    project.GetShellScriptBuildPhaseForTarget(
+                        mainTargetGuid,
+                        _copyResourceBundlesPhaseName,
+                        _shellPath,
+                        _copyResourceBundlesScript)))
+            {
+                project.AddShellScriptBuildPhase(
+                    mainTargetGuid,
+                    _copyResourceBundlesPhaseName,
+                    _shellPath,
+                    _copyResourceBundlesScript);
+            }
 
             project.WriteToFile(projectPath);
         }
